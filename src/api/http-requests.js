@@ -92,6 +92,46 @@ function setGlobalProxy(isDebug) {
   core.debug('--  setGlobalProxy() - END  --');
 }
 
+// Read the response body safely: an empty or non-JSON body must not throw
+// "Unexpected end of JSON input".
+async function readResponseBody(response) {
+  const text = await response.text();
+  if (!text || text.trim().length === 0) {
+    return { data: null, text: '' };
+  }
+  try {
+    return { data: JSON.parse(text), text };
+  } catch (parseError) {
+    return { data: null, text };
+  }
+}
+
+// Pull a human readable error message out of a Veracode REST API error payload.
+function extractApiErrorMessage(data, text) {
+  if (data && typeof data === 'object') {
+    const apiErrors = data._embedded && data._embedded.api_errors;
+    if (Array.isArray(apiErrors) && apiErrors.length > 0) {
+      return apiErrors
+        .map(e => [e.title, e.detail].filter(Boolean).join(': ') || e.code || JSON.stringify(e))
+        .join('; ');
+    }
+    if (data.message) return data.message;
+    if (data.error) return typeof data.error === 'string' ? data.error : JSON.stringify(data.error);
+    return JSON.stringify(data);
+  }
+  return text || '';
+}
+
+class VeracodeApiError extends Error {
+  constructor(message, status, statusText, body) {
+    super(message);
+    this.name = 'VeracodeApiError';
+    this.status = status;
+    this.statusText = statusText;
+    this.body = body;
+  }
+}
+
 async function getResourceByAttribute (vid, vkey, resource,isDebug) {
   const resourceUri = resource.resourceUri;
   const queryAttribute = resource.queryAttribute;
@@ -131,10 +171,12 @@ async function getResourceByAttribute (vid, vkey, resource,isDebug) {
     //   headers,
     //   ...(proxy && {dispatcher:proxy}) // We use global proxy setting
     // };
-    core.info(fetchOptions);
     // Make the request
     const response = await fetch(appUrl,fetchOptions);
-    const data = await response.json();
+    const { data, text } = await readResponseBody(response);
+    if (!response.ok) {
+      core.warning(`GET ${resourceUri} failed with HTTP ${response.status} ${response.statusText}: ${extractApiErrorMessage(data, text) || 'empty response body'}`);
+    }
 
     if (isDebug) {
         core.info('---- DEBUG OUTPUT START ----');
@@ -148,8 +190,8 @@ async function getResourceByAttribute (vid, vkey, resource,isDebug) {
         try {
           core.info(JSON.stringify(data,null,2));
         } catch (stringifyError) {
-          core.into('---- Response data is not JSON');
-          core.info(data);
+          core.info('---- Response data is not JSON');
+          core.info(text);
         }
         core.info('---- DEBUG OUTPUT END ----')
     }
@@ -197,7 +239,10 @@ async function getResource (vid, vkey, resource,isDebug) {
     //   ...(proxy && {dispatcher:proxy})
     // });
 
-    const data = await response.json();
+    const { data, text } = await readResponseBody(response);
+    if (!response.ok) {
+      core.warning(`GET ${resourceUri} failed with HTTP ${response.status} ${response.statusText}: ${extractApiErrorMessage(data, text) || 'empty response body'}`);
+    }
 
     // if (proxy) {
     //   // Close the proxy
@@ -228,31 +273,47 @@ async function createResource(vid, vkey, resource,isDebug) {
   //let proxy = getProxy(isDebug);
 
   const appUrl = `https://${host}${resourceUri}`;
-  try {
 
-    const response = await fetch(appUrl,{ 
+  let response;
+  try {
+    response = await fetch(appUrl,{
       method: 'POST',
       headers: headers,
       body: JSON.stringify(resourceData) //,
 //      ...(proxy && {dispatcher:proxy})
       });
-
-    // if (proxy) {
-    //   // Close the proxy
-    //   await proxy.close();
-    // }
-    return data = await response.json();
-
   } catch (error) {
-    console.error(error);
-    // if (proxy) {
-    //   // Close the proxy
-    //   await proxy.close();
-    // }
+    throw new Error(`POST ${resourceUri} request failed: ${error.message}`);
   }
+
+  const { data, text } = await readResponseBody(response);
+
+  if (isDebug) {
+    core.info('---- DEBUG OUTPUT START ----');
+    core.info('---- createResource - post resource response ----');
+    core.info('---- Response Status: ' + response.status + ' ' + response.statusText);
+    core.info('---- Response Body: ' + (text || '<empty>'));
+    core.info('---- DEBUG OUTPUT END ----');
+  }
+
+  if (!response.ok) {
+    const detail = extractApiErrorMessage(data, text) || 'empty response body';
+    throw new VeracodeApiError(
+      `POST ${resourceUri} failed with HTTP ${response.status} ${response.statusText}: ${detail}`,
+      response.status, response.statusText, data || text);
+  }
+
+  if (data === null) {
+    throw new VeracodeApiError(
+      `POST ${resourceUri} returned HTTP ${response.status} but the response body was ${text ? 'not valid JSON: ' + text : 'empty'}`,
+      response.status, response.statusText, text);
+  }
+
+  return data;
 }
 
 module.exports = {
+  VeracodeApiError,
   getResourceByAttribute,
   getResource,
   createResource,

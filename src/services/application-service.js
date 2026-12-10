@@ -18,7 +18,7 @@ async function getApplicationByName(vid, vkey, applicationName,isDebug) {
     queryAttribute: 'name',
     queryValue: encodeURIComponent(applicationName)
   };
-  core.debug(resource);
+  core.debug(JSON.stringify(resource));
   const response = await getResourceByAttribute(vid, vkey, resource,isDebug);
   return response;
 }
@@ -31,7 +31,7 @@ async function getVeracodeSandboxIDFromProfile(vid, vkey, appguid, debug) {
   };
   const response = await getResource(vid, vkey, resource);
   if (debug)
-    core.debug(response);
+    core.debug(JSON.stringify(response));
   return response;
 }
 
@@ -44,9 +44,18 @@ async function createSandboxRequest(vid, vkey, appguid, sandboxname, debug) {
         name: sandboxname
     }
   };
-  const response = await createResource(vid, vkey, resource);
+  let response;
+  try {
+    response = await createResource(vid, vkey, resource, debug);
+  } catch (error) {
+    throw new Error(`Unable to create sandbox '${sandboxname}': ${error.message}. ` +
+      'If the application has reached its maximum number of sandboxes, delete unused sandboxes or reuse an existing one.');
+  }
   if (debug)
-    core.debug(response);
+    core.debug(JSON.stringify(response));
+  if (!response.id || !response.guid) {
+    throw new Error(`Unable to create sandbox '${sandboxname}': unexpected API response ${JSON.stringify(response)}`);
+  }
   return response;
 }
 
@@ -114,7 +123,7 @@ async function getVeracodeApplicationForPolicyScan(vid, vkey, applicationName, p
   if (debug) {
     core.debug(`Module: application-service, function: getVeracodeApplicationForPolicyScan. Application: ${applicationName}`);
     core.debug(`Check if ${applicationName} is found via Application API`);
-    core.debug(responseData);
+    core.debug(JSON.stringify(responseData));
   }
   const profile = profileExists(responseData, applicationName);
   if (debug)
@@ -248,7 +257,7 @@ async function getVeracodeApplicationScanStatus(vid, vkey, veracodeApp, buildId,
       }
     } catch (error) {
       core.error(`Error parsing GetBuildInfo XML response: ${error.message}`);
-      if (debug) {
+      if (isDebug) {
         core.debug(`Raw XML output: ${outputXML}`);
       }
       throw error;

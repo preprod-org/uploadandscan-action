@@ -102,6 +102,9 @@ async function run() {
       const sandboxes = await getVeracodeSandboxIDFromProfile(vid, vkey, veracodeApp.appGuid, debug);
 
       core.info('Finding Sandbox ID & GUID');
+      if (!sandboxes || !sandboxes.page) {
+        throw new Error(`Unable to retrieve sandboxes for application '${appname}'. Response: ${JSON.stringify(sandboxes)}`);
+      }
       if (sandboxes.page.total_elements !== 0) {
         for (let i = 0; i < sandboxes._embedded.sandboxes.length; i++){
           if (sandboxes._embedded.sandboxes[i].name.toLowerCase() === sandboxname.toLowerCase()){
@@ -141,7 +144,9 @@ async function run() {
       core.info(`Veracode Policy Scan Created, Build Id: ${buildId}`);
     }
   } catch (error) {
-    core.setFailed('Failed to create Veracode Scan. App not in state where new builds are allowed.');
+    if (debug && error && error.stack)
+      core.debug(error.stack);
+    core.setFailed(`Failed to create Veracode Scan: ${error && error.message ? error.message : error}`);
     return;
   }
 

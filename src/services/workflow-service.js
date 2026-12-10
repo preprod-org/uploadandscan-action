@@ -2,7 +2,7 @@ const core = require('@actions/core');
 const appConfig = require('../app-cofig.js');
 const { getVeracodeApplicationForPolicyScan, getVeracodeSandboxIDFromProfile, createSandboxRequest, getVeracodeApplicationScanStatus, getVeracodeApplicationFindings
 } = require('./application-service.js');
-const { downloadJar, runCommand} = require('../api/java-wrapper.js');
+const { downloadJar, runCommandWithOutput } = require('../api/java-wrapper.js');
 const fs = require('fs');
 const util = require('util');
 const { exec, execFileSync, execSync , spawn} = require('child_process');
@@ -45,6 +45,9 @@ async function executeStaticScans(vid, vkey, appname, policy, teams, createprofi
       const sandboxes = await getVeracodeSandboxIDFromProfile(vid, vkey, veracodeApp.appGuid, debug);
 
       core.info('Finding Sandbox ID & GUID');
+      if (!sandboxes || !sandboxes.page) {
+        throw new Error(`Unable to retrieve sandboxes for application '${appname}'. Response: ${JSON.stringify(sandboxes)}`);
+      }
       if (sandboxes.page.total_elements !== 0) {
         for (let i = 0; i < sandboxes._embedded.sandboxes.length; i++) {
           if (sandboxes._embedded.sandboxes[i].name.toLowerCase() === sandboxname.toLowerCase()) {
@@ -57,13 +60,11 @@ async function executeStaticScans(vid, vkey, appname, policy, teams, createprofi
         }
       }
       if (sandboxID == undefined && createsandbox == 'true') {
-        if (debug)
-          core.debug(`Sandbox Not Found. Creating Sandbox: ${sandboxname}`);
-        //create sandbox
-        const createSandboxResponse = await createSandboxRequest(vid, vkey, veracodeApp.appGuid, sandboxname, debug);
-        core.info(`Veracode Sandbox Created: ${createSandboxResponse.name} / ${createSandboxResponse.guid}`);
-        sandboxID = createSandboxResponse.id;
-        sandboxGUID = createSandboxResponse.guid;
+        // UploadAndScanByAppId is invoked with -createsandbox true, so the Java wrapper creates
+        // the sandbox itself and reports platform errors (e.g. sandbox limit reached) directly.
+        const existingCount = sandboxes && sandboxes._embedded && Array.isArray(sandboxes._embedded.sandboxes)
+          ? sandboxes._embedded.sandboxes.length : 0;
+        core.info(`Sandbox '${sandboxname}' not found (application has ${existingCount} sandbox(es)). It will be created by the Veracode upload and scan.`);
 
         await executeSandboxScan(vid, vkey, veracodeApp, jarName, version, filepath, responseCode, sandboxID, sandboxGUID, sandboxname, debug)
         core.info(`Veracode Sandbox Scan Created, Build Id: ${version}`);
@@ -90,8 +91,9 @@ async function executeStaticScans(vid, vkey, appname, policy, teams, createprofi
       await executePolicyScan(vid, vkey, veracodeApp, jarName, version, filepath, responseCode, failbuild, debug)
     }
   } catch (error) {
-    console.log(error)
-    core.setFailed('Failed to create Veracode Scan. App not in state where new builds are allowed.');
+    if (debug && error && error.stack)
+      core.debug(error.stack);
+    core.setFailed(`Failed to create Veracode Scan: ${error && error.message ? error.message : error}`);
     return;
   }
 
@@ -353,11 +355,29 @@ async function executeSandboxScan(vid, vkey, veracodeApp, jarName, version, file
     createSandboxArgumnets.push('-debug');
     core.debug(`Module: workflow-service, function: executeSandboxScan. Action:UploadAndScanByAppId. Application: ${veracodeApp.appId}`);
   }
-  const output = await runCommand(createSandboxCommand,createSandboxArgumnets);
-  const outputXML = output.toString();
-  if (debug)
-    core.debug(outputXML);
+  const { code, stdout, stderr } = await runCommandWithOutput(createSandboxCommand, createSandboxArgumnets);
+  if (code !== 0) {
+    throw new Error(describeWrapperFailure(stdout, stderr, code, sandboxname));
+  }
   return;
+}
+
+// Build a meaningful error message from the Java API wrapper output.
+function describeWrapperFailure(stdout, stderr, code, sandboxname) {
+  const combined = `${stdout || ''}\n${stderr || ''}`;
+  const lines = combined.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+  const sandboxLimitRegex = /sandbox[^\n]*(limit|maximum|max\b|exceed)|(limit|maximum|max\b|exceed)[^\n]*sandbox/i;
+  const limitLine = lines.find(l => sandboxLimitRegex.test(l));
+  if (limitLine) {
+    return `Sandbox limit reached while creating sandbox '${sandboxname}': ${limitLine.replace(/\.+$/, '')}. ` +
+      'Delete unused sandboxes on the Veracode Platform or reuse an existing sandbox name.';
+  }
+
+  const errorRegex = /error|exception|unable|not allowed|denied|failed|invalid/i;
+  const errorLines = lines.filter(l => errorRegex.test(l) && !/^\s*at\s/.test(l));
+  const detail = (errorLines.length > 0 ? errorLines : lines.slice(-5)).slice(-5).join(' | ');
+  return `Veracode upload and scan exited with code ${code}${detail ? `: ${detail}` : ''}`;
 }
  
 module.exports = {executeStaticScans};

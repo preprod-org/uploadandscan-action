@@ -44,6 +44,28 @@ async function downloadJar ()  {
   return `vosp-api-wrappers-java-${latestVersion}.jar`;
 }
 
+// Runs a command and resolves with { code, stdout, stderr } without calling setFailed,
+// so callers can inspect the wrapper output and report a meaningful error.
+function runCommandWithOutput(command, args = []) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    const child = spawn(command, args);
+    child.stdout.on('data', (data) => {
+      const str = data.toString();
+      stdout += str;
+      core.info(str);
+    });
+    child.stderr.on('data', (data) => {
+      const str = data.toString();
+      stderr += str;
+      core.info(str);
+    });
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    child.on('error', (err) => resolve({ code: -1, stdout, stderr: stderr + err.message }));
+  });
+}
+
 async function runCommand (command, args = []){
   return new Promise((resolve) => {
     let output = '';
@@ -82,4 +104,5 @@ async function runCommand (command, args = []){
 module.exports = {
   downloadJar,
   runCommand,
+  runCommandWithOutput,
 }
