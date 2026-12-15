@@ -145,9 +145,30 @@ async function executePolicyScan(vid, vkey, veracodeApp, jarName, version, filep
       core.info(output);
     });
 
+    // Without this handler a spawn failure (e.g. java not found) would never resolve the promise.
+    child.on('error', (err) => {
+      core.setFailed(`Failed to run Veracode Policy Scan: unable to start the Veracode Java wrapper: ${err.message}`);
+      resolve(responseCode);
+    });
+
     child.on('close', async (code) => {
       if (debug)
         core.debug(`Jar process closed with exit code: ${code}`);
+
+      // Only short-circuit when the wrapper failed BEFORE a scan was submitted
+      // (argument / API / CSV errors). Exit code 4 (Did Not Pass Policy) and failures
+      // after submission keep the existing flow so policy evaluation behaves as before.
+      const scanSubmitted = stdout.includes('The analysis id of the new analysis is "');
+      if (code !== null && code !== 0) {
+        const { summary, apiMessages } = describeWrapperFailure(stdout, stderr, code);
+        if (!scanSubmitted && code !== 4) {
+          annotateApiMessages(apiMessages, 'error');
+          core.setFailed(`Failed to run Veracode Policy Scan: ${summary}`);
+          resolve(responseCode);
+          return;
+        }
+        annotateApiMessages(apiMessages, 'warning');
+      }
 
       if (stdout) {
         try {
@@ -357,27 +378,83 @@ async function executeSandboxScan(vid, vkey, veracodeApp, jarName, version, file
   }
   const { code, stdout, stderr } = await runCommandWithOutput(createSandboxCommand, createSandboxArgumnets);
   if (code !== 0) {
-    throw new Error(describeWrapperFailure(stdout, stderr, code, sandboxname));
+    const { summary, apiMessages } = describeWrapperFailure(stdout, stderr, code, sandboxname);
+    annotateApiMessages(apiMessages, 'error');
+    throw new Error(summary);
   }
   return;
 }
 
-// Build a meaningful error message from the Java API wrapper output.
+// The Veracode XML API returns these as <error> elements; surface them as annotations.
+function annotateApiMessages(apiMessages, level) {
+  for (const msg of apiMessages) {
+    if (level === 'warning')
+      core.warning(msg, { title: 'Veracode API message' });
+    else
+      core.error(msg, { title: 'Veracode API error' });
+  }
+}
+
+// Java API wrapper exit codes (com.veracode.apiwrapper.cli.VeracodeCommand$ReturnCode).
+const WRAPPER_RETURN_CODES = {
+  0: 'Success',
+  1: 'Argument Input Error - invalid or missing wrapper parameters',
+  2: 'API Error - the Veracode platform rejected the request',
+  3: 'CSV File Input Error',
+  4: 'Did Not Pass Policy',
+};
+
+// Build a user friendly error message from the Java API wrapper output.
 function describeWrapperFailure(stdout, stderr, code, sandboxname) {
   const combined = `${stdout || ''}\n${stderr || ''}`;
-  const lines = combined.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  // Strip the wrapper's "[yyyy.MM.dd HH:mm:ss.SSS] " timestamp prefix and drop noise.
+  const lines = combined
+    .split(/\r?\n/)
+    .map(l => l.replace(/^\s*\[\d{4}\.\d{2}\.\d{2} [\d:.]+\]\s?/, '').trim())
+    .filter(l => l && !/^SLF4J:/.test(l));
 
-  const sandboxLimitRegex = /sandbox[^\n]*(limit|maximum|max\b|exceed)|(limit|maximum|max\b|exceed)[^\n]*sandbox/i;
-  const limitLine = lines.find(l => sandboxLimitRegex.test(l));
-  if (limitLine) {
-    return `Sandbox limit reached while creating sandbox '${sandboxname}': ${limitLine.replace(/\.+$/, '')}. ` +
-      'Delete unused sandboxes on the Veracode Platform or reuse an existing sandbox name.';
+  // The wrapper reports platform errors as:
+  //   * Action "UploadAndScanByAppId" returned the following message:
+  //   * <message line(s)>
+  const apiMessages = [];
+  const startIdx = lines.findIndex(l => /returned the following message:?$/i.test(l));
+  if (startIdx !== -1) {
+    for (let i = startIdx + 1; i < lines.length && lines[i].startsWith('*'); i++) {
+      const msg = lines[i].replace(/^\*\s*/, '').trim();
+      if (msg) apiMessages.push(msg);
+    }
   }
 
-  const errorRegex = /error|exception|unable|not allowed|denied|failed|invalid/i;
-  const errorLines = lines.filter(l => errorRegex.test(l) && !/^\s*at\s/.test(l));
-  const detail = (errorLines.length > 0 ? errorLines : lines.slice(-5)).slice(-5).join(' | ');
-  return `Veracode upload and scan exited with code ${code}${detail ? `: ${detail}` : ''}`;
+  const codeMeaning = WRAPPER_RETURN_CODES[code] || 'Unknown error';
+  const apiMessage = apiMessages.join(' ');
+
+  // createsandbox.do: "An application can have up to N sandboxes. To create a new sandbox, you must delete one."
+  const limitMatch = /can have up to (\d+) sandboxes/i.exec(apiMessage);
+  if (limitMatch) {
+    return {
+      apiMessages,
+      summary: `Sandbox limit reached: application already has the maximum of ${limitMatch[1]} sandboxes, ` +
+        `so sandbox '${sandboxname}' could not be created. Delete an unused sandbox on the Veracode Platform ` +
+        'or reuse an existing sandbox name, then re-run the scan.',
+    };
+  }
+
+  if (apiMessage) {
+    return {
+      apiMessages,
+      summary: `Veracode returned an error (wrapper exit code ${code}: ${codeMeaning}): ${apiMessage}`,
+    };
+  }
+
+  // Fallback: surface the most relevant lines of output, excluding the wrapper's own return-code line.
+  const relevant = lines.filter(l => !/^Wrapper return code/i.test(l) && !/^at\s/.test(l));
+  const errorRegex = /error|exception|unable|not allowed|denied|failed|invalid|could not/i;
+  const errorLines = relevant.filter(l => errorRegex.test(l));
+  const detail = (errorLines.length > 0 ? errorLines : relevant.slice(-3)).slice(-3).join(' | ');
+  return {
+    apiMessages,
+    summary: `Veracode upload and scan failed (wrapper exit code ${code}: ${codeMeaning})${detail ? `: ${detail}` : ''}`,
+  };
 }
  
 module.exports = {executeStaticScans};
