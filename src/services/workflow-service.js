@@ -2,7 +2,7 @@ const core = require('@actions/core');
 const appConfig = require('../app-cofig.js');
 const { getVeracodeApplicationForPolicyScan, getVeracodeSandboxIDFromProfile, createSandboxRequest, getVeracodeApplicationScanStatus, getVeracodeApplicationFindings
 } = require('./application-service.js');
-const { downloadJar, runCommand} = require('../api/java-wrapper.js');
+const { downloadJar, runCommandWithOutput } = require('../api/java-wrapper.js');
 const fs = require('fs');
 const util = require('util');
 const { exec, execFileSync, execSync , spawn} = require('child_process');
@@ -45,6 +45,9 @@ async function executeStaticScans(vid, vkey, appname, policy, teams, createprofi
       const sandboxes = await getVeracodeSandboxIDFromProfile(vid, vkey, veracodeApp.appGuid, debug);
 
       core.info('Finding Sandbox ID & GUID');
+      if (!sandboxes || !sandboxes.page) {
+        throw new Error(`Unable to retrieve sandboxes for application '${appname}'. Response: ${JSON.stringify(sandboxes)}`);
+      }
       if (sandboxes.page.total_elements !== 0) {
         for (let i = 0; i < sandboxes._embedded.sandboxes.length; i++) {
           if (sandboxes._embedded.sandboxes[i].name.toLowerCase() === sandboxname.toLowerCase()) {
@@ -57,13 +60,11 @@ async function executeStaticScans(vid, vkey, appname, policy, teams, createprofi
         }
       }
       if (sandboxID == undefined && createsandbox == 'true') {
-        if (debug)
-          core.debug(`Sandbox Not Found. Creating Sandbox: ${sandboxname}`);
-        //create sandbox
-        const createSandboxResponse = await createSandboxRequest(vid, vkey, veracodeApp.appGuid, sandboxname, debug);
-        core.info(`Veracode Sandbox Created: ${createSandboxResponse.name} / ${createSandboxResponse.guid}`);
-        sandboxID = createSandboxResponse.id;
-        sandboxGUID = createSandboxResponse.guid;
+        // UploadAndScanByAppId is invoked with -createsandbox true, so the Java wrapper creates
+        // the sandbox itself and reports platform errors (e.g. sandbox limit reached) directly.
+        const existingCount = sandboxes && sandboxes._embedded && Array.isArray(sandboxes._embedded.sandboxes)
+          ? sandboxes._embedded.sandboxes.length : 0;
+        core.info(`Sandbox '${sandboxname}' not found (application has ${existingCount} sandbox(es)). It will be created by the Veracode upload and scan.`);
 
         await executeSandboxScan(vid, vkey, veracodeApp, jarName, version, filepath, responseCode, sandboxID, sandboxGUID, sandboxname, debug)
         core.info(`Veracode Sandbox Scan Created, Build Id: ${version}`);
@@ -90,65 +91,126 @@ async function executeStaticScans(vid, vkey, appname, policy, teams, createprofi
       await executePolicyScan(vid, vkey, veracodeApp, jarName, version, filepath, responseCode, failbuild, debug)
     }
   } catch (error) {
-    console.log(error)
-    core.setFailed('Failed to create Veracode Scan. App not in state where new builds are allowed.');
+    if (debug && error && error.stack)
+      core.debug(error.stack);
+    core.setFailed(`Failed to create Veracode Scan: ${error && error.message ? error.message : error}`);
     return;
   }
 
 }
 
 async function executePolicyScan(vid, vkey, veracodeApp, jarName, version, filepath, responseCode, failbuild, debug) {
-  const debugFlag = debug ? ' -debug' : '';
+  const debugFlag = debug ? '-debug' : '';
   if (debug)
     core.debug(`Module: workflow-service, function: executePolicyScan. Application: ${veracodeApp.appId}`);
-  const policyScanCommand = `java -jar ${jarName} -action UploadAndScanByAppId -vid ${vid} -vkey ${vkey} -appid ${veracodeApp.appId} -filepath ${filepath} -version ${version} -scanpollinginterval 30 -autoscan true -scanallnonfataltoplevelmodules true -includenewmodules true -scantimeout 6000 -deleteincompletescan 2${debugFlag}`;
-  let scan_id = "";
+
+  const args = [
+    '-jar', jarName,
+    '-action', 'UploadAndScanByAppId',
+    '-vid', vid,
+    '-vkey', vkey,
+    '-appid', veracodeApp.appId.toString(),
+    '-filepath', filepath,
+    '-version', version,
+    '-scanpollinginterval', '30',
+    '-autoscan', 'true',
+    '-scanallnonfataltoplevelmodules', 'true',
+    '-includenewmodules', 'true',
+    '-scantimeout', '6000',
+    '-deleteincompletescan', '2'
+  ];
+
+  if (debugFlag) args.push(debugFlag);
+
+  core.info(`Command to execute the policy scan : java ${args.join(' ')}`);
+
+  let stdout = '';
+  let stderr = '';
+  let scan_id = '';
   let sandboxID;
   let sandboxGUID;
-  let stdout;
-  let stderr;
-  try {
-    core.info(`Command to execute the policy scan : ${policyScanCommand}`);
-    stdout = execSync(policyScanCommand, { encoding: "utf-8" });
-  } catch (error) {
-    stdout = error.stdout?.toString();
-    stderr = error.stderr?.toString();
-  }
 
-  if (debug) {
-    core.debug(stdout);
-    core.debug(stderr);
-  }
-  if (stdout) {
-    scan_id = extractValue(
-        stdout,
-        'The analysis id of the new analysis is "',
-        '"'
-    );
-    core.info("Waiting for Scan Results...");
-    const output1 = await checkPolicyScanStatus(
-        vid,
-        vkey,
-        veracodeApp,
-        scan_id,
-        failbuild
-    );
+  return new Promise((resolve) => {
+    const child = spawn('java', args);
 
-    if (debug)
-      core.debug(`scan status: :${output1}`);
-  } else {
-    core.info("No information from Policy scan could be captured!");
-  }
+    child.stdout.on('data', (data) => {
+      const output = data.toString();
+      stdout += output;
+      core.info(output);
+    });
 
-  await getVeracodeApplicationFindings(
-      vid,
-      vkey,
-      veracodeApp,
-      version,
-      sandboxID,
-      sandboxGUID
-  );
-  return responseCode;
+    child.stderr.on('data', (data) => {
+      const output = data.toString();
+      stderr += output;
+      core.info(output);
+    });
+
+    // Without this handler a spawn failure (e.g. java not found) would never resolve the promise.
+    child.on('error', (err) => {
+      core.setFailed(`Failed to run Veracode Policy Scan: unable to start the Veracode Java wrapper: ${err.message}`);
+      resolve(responseCode);
+    });
+
+    child.on('close', async (code) => {
+      if (debug)
+        core.debug(`Jar process closed with exit code: ${code}`);
+
+      // Only short-circuit when the wrapper failed BEFORE a scan was submitted
+      // (argument / API / CSV errors). Exit code 4 (Did Not Pass Policy) and failures
+      // after submission keep the existing flow so policy evaluation behaves as before.
+      const scanSubmitted = stdout.includes('The analysis id of the new analysis is "');
+      if (code !== null && code !== 0) {
+        const { summary, apiMessages } = describeWrapperFailure(stdout, stderr, code);
+        if (!scanSubmitted && code !== 4) {
+          annotateApiMessages(apiMessages, 'error');
+          core.setFailed(`Failed to run Veracode Policy Scan: ${summary}`);
+          resolve(responseCode);
+          return;
+        }
+        annotateApiMessages(apiMessages, 'warning');
+      }
+
+      if (stdout) {
+        try {
+          scan_id = extractValue(
+              stdout,
+              'The analysis id of the new analysis is "',
+              '"'
+          );
+          core.info("Waiting for Scan Results...");
+          const output1 = await checkPolicyScanStatus(
+              vid,
+              vkey,
+              veracodeApp,
+              scan_id,
+              failbuild
+          );
+
+          if (debug)
+            core.debug(`scan status: ${output1}`);
+        } catch (error) {
+          core.setFailed(`Error processing scan results: ${error.message}`);
+        }
+      } else {
+        core.info("No information from Policy scan could be captured!");
+      }
+
+      try {
+        await getVeracodeApplicationFindings(
+            vid,
+            vkey,
+            veracodeApp,
+            version,
+            sandboxID,
+            sandboxGUID
+        );
+      } catch (error) {
+        core.debug(`Error fetching findings: ${error.message}`);
+      }
+
+      resolve(responseCode);
+    });
+  });
 }
 
 
@@ -314,11 +376,85 @@ async function executeSandboxScan(vid, vkey, veracodeApp, jarName, version, file
     createSandboxArgumnets.push('-debug');
     core.debug(`Module: workflow-service, function: executeSandboxScan. Action:UploadAndScanByAppId. Application: ${veracodeApp.appId}`);
   }
-  const output = await runCommand(createSandboxCommand,createSandboxArgumnets);
-  const outputXML = output.toString();
-  if (debug)
-    core.debug(outputXML);
+  const { code, stdout, stderr } = await runCommandWithOutput(createSandboxCommand, createSandboxArgumnets);
+  if (code !== 0) {
+    const { summary, apiMessages } = describeWrapperFailure(stdout, stderr, code, sandboxname);
+    annotateApiMessages(apiMessages, 'error');
+    throw new Error(summary);
+  }
   return;
+}
+
+// The Veracode XML API returns these as <error> elements; surface them as annotations.
+function annotateApiMessages(apiMessages, level) {
+  for (const msg of apiMessages) {
+    if (level === 'warning')
+      core.warning(msg, { title: 'Veracode API message' });
+    else
+      core.error(msg, { title: 'Veracode API error' });
+  }
+}
+
+// Java API wrapper exit codes (com.veracode.apiwrapper.cli.VeracodeCommand$ReturnCode).
+const WRAPPER_RETURN_CODES = {
+  0: 'Success',
+  1: 'Argument Input Error - invalid or missing wrapper parameters',
+  2: 'API Error - the Veracode platform rejected the request',
+  3: 'CSV File Input Error',
+  4: 'Did Not Pass Policy',
+};
+
+// Build a user friendly error message from the Java API wrapper output.
+function describeWrapperFailure(stdout, stderr, code, sandboxname) {
+  const combined = `${stdout || ''}\n${stderr || ''}`;
+  // Strip the wrapper's "[yyyy.MM.dd HH:mm:ss.SSS] " timestamp prefix and drop noise.
+  const lines = combined
+    .split(/\r?\n/)
+    .map(l => l.replace(/^\s*\[\d{4}\.\d{2}\.\d{2} [\d:.]+\]\s?/, '').trim())
+    .filter(l => l && !/^SLF4J:/.test(l));
+
+  // The wrapper reports platform errors as:
+  //   * Action "UploadAndScanByAppId" returned the following message:
+  //   * <message line(s)>
+  const apiMessages = [];
+  const startIdx = lines.findIndex(l => /returned the following message:?$/i.test(l));
+  if (startIdx !== -1) {
+    for (let i = startIdx + 1; i < lines.length && lines[i].startsWith('*'); i++) {
+      const msg = lines[i].replace(/^\*\s*/, '').trim();
+      if (msg) apiMessages.push(msg);
+    }
+  }
+
+  const codeMeaning = WRAPPER_RETURN_CODES[code] || 'Unknown error';
+  const apiMessage = apiMessages.join(' ');
+
+  // createsandbox.do: "An application can have up to N sandboxes. To create a new sandbox, you must delete one."
+  const limitMatch = /can have up to (\d+) sandboxes/i.exec(apiMessage);
+  if (limitMatch) {
+    return {
+      apiMessages,
+      summary: `Sandbox limit reached: application already has the maximum of ${limitMatch[1]} sandboxes, ` +
+        `so sandbox '${sandboxname}' could not be created. Delete an unused sandbox on the Veracode Platform ` +
+        'or reuse an existing sandbox name, then re-run the scan.',
+    };
+  }
+
+  if (apiMessage) {
+    return {
+      apiMessages,
+      summary: `Veracode returned an error (wrapper exit code ${code}: ${codeMeaning}): ${apiMessage}`,
+    };
+  }
+
+  // Fallback: surface the most relevant lines of output, excluding the wrapper's own return-code line.
+  const relevant = lines.filter(l => !/^Wrapper return code/i.test(l) && !/^at\s/.test(l));
+  const errorRegex = /error|exception|unable|not allowed|denied|failed|invalid|could not/i;
+  const errorLines = relevant.filter(l => errorRegex.test(l));
+  const detail = (errorLines.length > 0 ? errorLines : relevant.slice(-3)).slice(-3).join(' | ');
+  return {
+    apiMessages,
+    summary: `Veracode upload and scan failed (wrapper exit code ${code}: ${codeMeaning})${detail ? `: ${detail}` : ''}`,
+  };
 }
  
 module.exports = {executeStaticScans};
