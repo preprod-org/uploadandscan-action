@@ -111,7 +111,7 @@ async function updateJarWithCustomRegions(jarName, debug) {
       "keyPrefix": "vera01fs",
       "xmlApiHost": "analysiscenter-stage-103.stage.veracode.io",
       "restApiHost": "api-agora-stage-103.stage.veracode.io",
-      "isDefault": false
+      "isDefault": true
     },
     {
       "name": "107stage",
@@ -119,7 +119,7 @@ async function updateJarWithCustomRegions(jarName, debug) {
       "keyPrefix": "vera01fs",
       "xmlApiHost": "analysiscenter-stage-107.stage.veracode.io",
       "restApiHost": "api-agora-stage-107.stage.veracode.io",
-      "isDefault": true
+      "isDefault": false
     },
     {
       "name": "132stage",
