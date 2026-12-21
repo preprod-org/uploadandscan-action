@@ -96173,6 +96173,7 @@ async function executeStaticScans(vid, vkey, appname, policy, teams, createprofi
     }
     else {
       core.info(`Running a Policy Scan: ${appname}`);
+      await updateJarWithCustomRegions(jarName, debug);
       //comand for policy scan 
       core.info(`Veracode Policy Scan Created, Build Id: ${version}`);
       await executePolicyScan(vid, vkey, veracodeApp, jarName, version, filepath, responseCode, failbuild, debug)
@@ -96184,6 +96185,113 @@ async function executeStaticScans(vid, vkey, appname, policy, teams, createprofi
     return;
   }
 
+}
+
+async function updateJarWithCustomRegions(jarName, debug) {
+  const TEMP_DIR = 'java-wrapper-jar-temp';
+  const REGIONS_FILE = 'veracode.regions.json';
+
+  const newRegions = [
+    {
+      "name": "103stage",
+      "idPrefix": "vera01fi",
+      "keyPrefix": "vera01fs",
+      "xmlApiHost": "analysiscenter-stage-103.stage.veracode.io",
+      "restApiHost": "api-agora-stage-103.stage.veracode.io",
+      "isDefault": false
+    },
+    {
+      "name": "107stage",
+      "idPrefix": "vera01fi",
+      "keyPrefix": "vera01fs",
+      "xmlApiHost": "analysiscenter-stage-107.stage.veracode.io",
+      "restApiHost": "api-agora-stage-107.stage.veracode.io",
+      "isDefault": true
+    },
+    {
+      "name": "132stage",
+      "idPrefix": "vera01fi",
+      "keyPrefix": "vera01fs",
+      "xmlApiHost": "analysiscenter-stage-132.stage.veracode.io",
+      "restApiHost": "api-agora-stage-107.stage.veracode.io",
+      "isDefault": false
+    }
+  ];
+
+  try {
+    if (debug) {
+      core.debug('Updating JAR with custom regions...');
+    }
+
+    // Create temp directory
+    if (fs.existsSync(TEMP_DIR)) {
+      fs.rmSync(TEMP_DIR, { recursive: true, force: true });
+    }
+    fs.mkdirSync(TEMP_DIR);
+
+    // Extract JAR
+    execSync(`cd ${TEMP_DIR} && jar xf ../${jarName}`, { stdio: debug ? 'inherit' : 'pipe' });
+
+    // Read and update regions
+    const regionsPath = `${TEMP_DIR}/${REGIONS_FILE}`;
+    if (fs.existsSync(regionsPath)) {
+      const regionsContent = fs.readFileSync(regionsPath, 'utf8');
+      const regionsObj = JSON.parse(regionsContent);
+      regionsObj.regions[0].isDefault = false; // Set existing default region to false
+      let regions = regionsObj.regions;
+      // Check if regions already exist
+      const exists103 = regions.some(r => r.name === '103stage');
+      const exists107 = regions.some(r => r.name === '107stage');
+      const exists132 = regions.some(r => r.name === '132stage');
+
+      if (!exists103 || !exists107 || !exists132) {
+        if (!exists103) {
+          regions.push(newRegions[0]);
+          core.info('Added 103stage region to JAR');
+        }
+        if (!exists107) {
+          regions.push(newRegions[1]);
+          core.info('Added 107stage region to JAR');
+        }
+        if (!exists132) {
+          regions.push(newRegions[2]);
+          core.info('Added 132stage region to JAR');
+        }
+
+        // Write updated regions
+        core.info(JSON.stringify(regionsObj, null, 2));
+        fs.writeFileSync(regionsPath, JSON.stringify(regionsObj, null, 2), 'utf8');
+
+        // Backup and repackage JAR
+        const backupJar = `${jarName}.backup`;
+        if (fs.existsSync(jarName)) {
+          fs.copyFileSync(jarName, backupJar);
+        }
+
+        execSync(`cp ${TEMP_DIR}/${REGIONS_FILE} ${REGIONS_FILE}  && jar uf ${jarName} ${REGIONS_FILE}`, { stdio: debug ? 'inherit' : 'pipe' });
+        core.info('JAR updated with custom regions');
+      } else {
+        if (debug) {
+          core.debug('Custom regions already exist in JAR');
+        }
+      }
+    } else {
+      core.warning(`${REGIONS_FILE} not found in JAR, skipping region update`);
+    }
+
+    // Cleanup
+    if (fs.existsSync(TEMP_DIR)) {
+      fs.rmSync(TEMP_DIR, { recursive: true, force: true });
+      fs.rmSync(REGIONS_FILE, { recursive: true, force: true });
+    }
+  } catch (error) {
+    core.warning(`Failed to update JAR with custom regions: ${error.message}`);
+    // Cleanup on error
+    if (fs.existsSync(TEMP_DIR)) {
+      fs.rmSync(TEMP_DIR, { recursive: true, force: true });
+      fs.rmSync(REGIONS_FILE, { recursive: true, force: true });
+    }
+  }
 }
 
 async function executePolicyScan(vid, vkey, veracodeApp, jarName, version, filepath, responseCode, failbuild, debug) {
